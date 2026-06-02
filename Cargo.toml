@@ -1,0 +1,25 @@
+[package]
+name = "smilehook"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["CyberSnake"]
+description = "Inline function hooking for Linux on x86-64, in the spirit of MinHook."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/CyberSnakeH/SmileHook"
+keywords = ["hook", "detour", "hooking", "trampoline", "minhook"]
+categories = ["development-tools::debugging", "os::linux-apis"]
+
+# `lib` (rlib) keeps SmileHook usable as a normal Rust dependency; `staticlib`
+# emits target/release/libsmilehook.a for linking the C ABI (src/ffi.rs) into a
+# C/C++ payload. Drop "staticlib" if you only consume it from Rust.
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+iced-x86 = "1"
+libc = "0.2"
+
+[dev-dependencies]
+libc = "0.2"
