@@ -264,9 +264,6 @@ the hooked one — never a torn result.
 ## Roadmap
 
 - [ ] Hooking by `/proc/self/maps` module + offset lookup
-- [ ] **Injection** into another process (distinct from the hooking engine):
-  `LD_PRELOAD` for a process you launch, `ptrace` / `/proc/<pid>/mem` for one
-  already running.
 - [ ] 32-bit x86 support
 - [ ] AArch64 support (the engine is ISA-specific)
 
