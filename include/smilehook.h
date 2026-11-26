@@ -36,6 +36,7 @@ extern "C" {
 
 /* Create a disabled hook over `target`, redirecting it to `detour`.
  * On success, *out_original receives the trampoline used to call the original.
+ * The entry uses 5 bytes for a reachable detour or relay, otherwise 14 bytes.
  * Creating a hook patches no code and freezes no thread. */
 int sh_create_hook(void *target, const void *detour, void **out_original);
 
@@ -59,7 +60,8 @@ int sh_queue_enable(void *target);
 int sh_queue_disable(void *target);
 int sh_apply_queued(void);
 
-/* Resolve a dynamic symbol (dlsym RTLD_DEFAULT). NULL if not found. */
+/* Resolve a dynamic symbol. Pass NULL or a readable NUL-terminated string.
+ * Returns NULL for a missing symbol or invalid UTF-8. */
 void *sh_symbol(const char *name);
 
 /* Static human-readable message for a status code (never NULL). */

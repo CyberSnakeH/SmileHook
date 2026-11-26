@@ -9,6 +9,9 @@
 //! code running in the current process. Injecting code into another process is
 //! a separate concern and out of scope here.
 //!
+//! On x86-64, the entry uses a five-byte relative jump when it can reach
+//! the detour or a nearby relay. Otherwise it uses a 14-byte absolute jump.
+//!
 //! ## Two layers
 //!
 //! * [`Hook`] — a single, RAII-managed hook. It is disabled and its trampoline
@@ -52,7 +55,7 @@
 //! ## Safety and concurrency
 //!
 //! Installing a hook patches live, executable code, so the detour **must** be
-//! ABI-compatible with the target. The 14-byte write is not atomic, so during
+//! ABI-compatible with the target. The entry write can span multiple bytes non-atomically, so during
 //! every enable, disable, and drop SmileHook freezes all other threads (a
 //! stop-the-world via a real-time signal) and relocates any thread caught
 //! inside the affected bytes. A thread that blocks the freeze signal will cause

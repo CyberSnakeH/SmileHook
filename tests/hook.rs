@@ -32,7 +32,11 @@ fn hook_redirects_and_trampoline_calls_original() {
     assert_eq!(std::hint::black_box(f(5)), 16); // 3 * 5 + 1
 
     let mut hook = unsafe {
-        Hook::new(target as *const () as *mut u8, detour as *const () as *const u8).unwrap()
+        Hook::new(
+            target as *const () as *mut u8,
+            detour as *const () as *const u8,
+        )
+        .unwrap()
     };
     ORIGINAL.store(hook.trampoline() as *mut u8, Ordering::SeqCst);
     assert!(!hook.is_enabled());

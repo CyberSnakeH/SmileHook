@@ -303,8 +303,12 @@ pub unsafe extern "C" fn sh_apply_queued() -> i32 {
 /// Resolve a dynamic symbol via `dlsym(RTLD_DEFAULT, name)`.
 ///
 /// Returns the address, or NULL if the symbol is not found or `name` is invalid.
+///
+/// # Safety
+/// A non-null `name` must point to a readable, NUL-terminated string
+/// for the duration of this call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sh_symbol(name: *const c_char) -> *mut c_void {
+pub unsafe extern "C" fn sh_symbol(name: *const c_char) -> *mut c_void {
     guard_ptr(|| {
         // SAFETY: `name` validity is the caller's contract; `as_str` handles NULL.
         match unsafe { as_str(name) }.map(symbol_address) {

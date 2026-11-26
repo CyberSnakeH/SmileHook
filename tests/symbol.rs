@@ -12,23 +12,35 @@ fn resolves_and_rejects_symbols() {
     );
 }
 
-// --- Refusing to hook a function too short for the jump --------------------
+// Exercise the short glibc syscall wrapper without changing the PID observed
+// by the test harness or other threads in this process.
+static GETPID_ORIGINAL: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+static GETPID_CALLED: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn noop_detour() -> libc::pid_t {
-    0
+extern "C" fn getpid_detour() -> libc::pid_t {
+    GETPID_CALLED.store(true, Ordering::Relaxed);
+    let original: extern "C" fn() -> libc::pid_t =
+        unsafe { std::mem::transmute(GETPID_ORIGINAL.load(Ordering::Acquire)) };
+    original()
 }
 
 #[test]
-fn rejects_too_short_function() {
-    // glibc `getpid` is a bare syscall wrapper (`endbr64; mov; syscall; ret`),
-    // only ~12 bytes — shorter than the 14-byte jump. Hooking it would overwrite
-    // the adjacent function, so it must be refused rather than silently corrupt
-    // memory.
+fn hooks_getpid_by_symbol() {
     let registry = Registry::new();
-    let result =
-        unsafe { registry.create_by_symbol("getpid", noop_detour as *const () as *const u8) };
-    assert_eq!(result.unwrap_err(), Error::PrologueTooShort);
-    assert!(registry.is_empty());
+    let target = symbol_address("getpid").unwrap();
+    let getpid: extern "C" fn() -> libc::pid_t = unsafe { std::mem::transmute(target) };
+    let expected = getpid();
+    let trampoline = unsafe {
+        registry
+            .create_by_symbol("getpid", getpid_detour as *const () as *const u8)
+            .unwrap()
+    };
+    GETPID_ORIGINAL.store(trampoline.cast_mut(), Ordering::Release);
+    unsafe { registry.enable(target).unwrap() };
+    assert_eq!(getpid(), expected);
+    unsafe { registry.disable(target).unwrap() };
+    assert!(GETPID_CALLED.load(Ordering::Relaxed));
+    assert_eq!(getpid(), expected);
 }
 
 // --- Hooking a substantial libc function transparently ---------------------
@@ -73,7 +85,10 @@ fn hook_libc_function_by_symbol() {
     unsafe { registry.disable(target).unwrap() };
 
     assert!(DETOUR_RAN.load(Ordering::SeqCst), "detour did not run");
-    assert_eq!(hooked, expected, "transparent detour must preserve the result");
+    assert_eq!(
+        hooked, expected,
+        "transparent detour must preserve the result"
+    );
     assert_eq!(real(ptr), expected, "behavior unchanged after disabling");
 
     unsafe { registry.remove(target).unwrap() };

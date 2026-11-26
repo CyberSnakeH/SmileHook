@@ -60,7 +60,11 @@ fn main() {
     );
     // SAFETY: the trampoline mapping is at least 48 bytes long.
     let trampoline_bytes = unsafe { std::slice::from_raw_parts(trampoline, 48) };
-    disassemble("TRAMPOLINE (first 48 bytes)", trampoline_bytes, trampoline as u64);
+    disassemble(
+        "TRAMPOLINE (first 48 bytes)",
+        trampoline_bytes,
+        trampoline as u64,
+    );
 
     let f: extern "C" fn(i32) -> i32 = std::hint::black_box(target);
     println!("\nbefore enable: f(5) = {}", f(5));

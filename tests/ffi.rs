@@ -40,7 +40,10 @@ fn c_api_round_trip() {
 
     // Create (patches nothing yet) and publish the trampoline.
     let mut original: *mut c_void = std::ptr::null_mut();
-    assert_eq!(unsafe { sh_create_hook(target, detour, &mut original) }, SH_OK);
+    assert_eq!(
+        unsafe { sh_create_hook(target, detour, &mut original) },
+        SH_OK
+    );
     assert!(!original.is_null());
     ORIGINAL.store(original as *mut u8, Ordering::SeqCst);
 
@@ -51,13 +54,19 @@ fn c_api_round_trip() {
     assert_eq!(ffi_target(2, 3), baseline);
 
     // Error paths: NULL args and a duplicate create on the same target.
-    assert_eq!(unsafe { sh_enable_hook(std::ptr::null_mut()) }, SH_ERR_NULL_ARG);
+    assert_eq!(
+        unsafe { sh_enable_hook(std::ptr::null_mut()) },
+        SH_ERR_NULL_ARG
+    );
     let mut sink: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe { sh_create_hook(std::ptr::null_mut(), detour, &mut sink) },
         SH_ERR_NULL_ARG,
     );
-    assert_eq!(unsafe { sh_create_hook(target, detour, &mut sink) }, SH_ERR_ALREADY_HOOKED);
+    assert_eq!(
+        unsafe { sh_create_hook(target, detour, &mut sink) },
+        SH_ERR_ALREADY_HOOKED
+    );
 
     // Queued batch path: queue, then apply under one freeze.
     assert_eq!(sh_queue_enable(target), SH_OK);
@@ -75,13 +84,18 @@ fn c_api_round_trip() {
 
 #[test]
 fn symbol_resolution() {
+    // SAFETY: each name below is NULL or a live, terminated C string.
+    assert!(unsafe { sh_symbol(c"\xff".as_ptr()) }.is_null());
     let name = c"strlen";
-    let addr = sh_symbol(name.as_ptr());
+    let addr = unsafe { sh_symbol(name.as_ptr()) };
     assert!(!addr.is_null(), "strlen should resolve via dlsym");
 
-    assert!(sh_symbol(std::ptr::null()).is_null(), "NULL name -> NULL");
     assert!(
-        sh_symbol(c"definitely_not_a_real_symbol_xyz".as_ptr()).is_null(),
+        unsafe { sh_symbol(std::ptr::null()) }.is_null(),
+        "NULL name -> NULL"
+    );
+    assert!(
+        unsafe { sh_symbol(c"definitely_not_a_real_symbol_xyz".as_ptr()) }.is_null(),
         "unknown symbol -> NULL",
     );
 }
@@ -103,10 +117,65 @@ fn strerror_is_never_null_and_distinct() {
         let ptr = sh_strerror(code);
         assert!(!ptr.is_null(), "sh_strerror({code}) returned NULL");
         let msg = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
-        assert!(!msg.is_empty(), "sh_strerror({code}) returned an empty message");
+        assert!(
+            !msg.is_empty(),
+            "sh_strerror({code}) returned an empty message"
+        );
         seen.push(msg.to_owned());
     }
     // The first seven are meant to be distinct messages.
     let distinct: std::collections::HashSet<_> = seen[..7].iter().collect();
-    assert_eq!(distinct.len(), 7, "status messages should be distinct: {seen:?}");
+    assert_eq!(
+        distinct.len(),
+        7,
+        "status messages should be distinct: {seen:?}"
+    );
+}
+
+#[test]
+fn c_api_hooks_strnlen_by_name_and_restores_live_entry() {
+    use std::ffi::c_char;
+    use std::sync::atomic::AtomicUsize;
+
+    type Strnlen = unsafe extern "C" fn(*const c_char, usize) -> usize;
+    static TEXT: &CStr = c"smilehook symbol test";
+    static TRAMPOLINE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static OBSERVED: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn detour(text: *const c_char, limit: usize) -> usize {
+        // Count only the test's exact buffer so unrelated libc callers cannot
+        // affect the assertions. Publication precedes enabling the hook.
+        if text == TEXT.as_ptr() {
+            OBSERVED.fetch_add(1, Ordering::Relaxed);
+        }
+        let original: Strnlen = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
+        unsafe { original(text, limit) }
+    }
+
+    let name = c"strnlen".as_ptr();
+    let entry = unsafe { sh_symbol(name) };
+    assert!(!entry.is_null());
+    let call: Strnlen = unsafe { std::mem::transmute(entry) };
+    let mut original = std::ptr::null_mut();
+    let rc = unsafe {
+        sh_create_hook_by_symbol(name, detour as *const () as *const c_void, &mut original)
+    };
+    assert_eq!(rc, SH_OK);
+    assert!(!original.is_null());
+    TRAMPOLINE.store(original, Ordering::Release);
+    let len = TEXT.to_bytes().len();
+    let limits = [0, 1, len - 1, len, len + 1, usize::MAX];
+    let check_calls = |expected_detour_calls| {
+        for limit in limits {
+            // SAFETY: the entire terminated string stays live for all calls.
+            assert_eq!(unsafe { call(TEXT.as_ptr(), limit) }, len.min(limit));
+        }
+        assert_eq!(OBSERVED.load(Ordering::Relaxed), expected_detour_calls);
+    };
+
+    check_calls(0);
+    assert_eq!(unsafe { sh_enable_hook(entry) }, SH_OK);
+    check_calls(limits.len());
+    assert_eq!(unsafe { sh_remove_hook(entry) }, SH_OK);
+    check_calls(limits.len());
 }

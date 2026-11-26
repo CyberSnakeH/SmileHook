@@ -29,7 +29,11 @@ fn create_enable_disable_remove_round_trip() {
 
     assert_eq!(std::hint::black_box(f(5)), 15);
 
-    let trampoline = unsafe { registry.create(target, detour_a as *const () as *const u8).unwrap() };
+    let trampoline = unsafe {
+        registry
+            .create(target, detour_a as *const () as *const u8)
+            .unwrap()
+    };
     ORIG_A.store(trampoline as *mut u8, Ordering::SeqCst);
     assert!(registry.is_installed(target));
     assert_eq!(registry.len(), 1);
@@ -81,9 +85,18 @@ fn operations_on_unknown_target_report_not_found() {
     let registry = Registry::new();
     let target = target_unknown as *const () as *mut u8;
 
-    assert_eq!(unsafe { registry.enable(target) }.unwrap_err(), Error::NotFound);
-    assert_eq!(unsafe { registry.disable(target) }.unwrap_err(), Error::NotFound);
-    assert_eq!(unsafe { registry.remove(target) }.unwrap_err(), Error::NotFound);
+    assert_eq!(
+        unsafe { registry.enable(target) }.unwrap_err(),
+        Error::NotFound
+    );
+    assert_eq!(
+        unsafe { registry.disable(target) }.unwrap_err(),
+        Error::NotFound
+    );
+    assert_eq!(
+        unsafe { registry.remove(target) }.unwrap_err(),
+        Error::NotFound
+    );
     assert!(!registry.is_installed(target));
 }
 
@@ -122,8 +135,16 @@ fn enable_all_and_disable_all() {
     let fx: extern "C" fn(i32) -> i32 = std::hint::black_box(target_x);
     let fy: extern "C" fn(i32) -> i32 = std::hint::black_box(target_y);
 
-    let trampoline_x = unsafe { registry.create(tx, detour_x as *const () as *const u8).unwrap() };
-    let trampoline_y = unsafe { registry.create(ty, detour_y as *const () as *const u8).unwrap() };
+    let trampoline_x = unsafe {
+        registry
+            .create(tx, detour_x as *const () as *const u8)
+            .unwrap()
+    };
+    let trampoline_y = unsafe {
+        registry
+            .create(ty, detour_y as *const () as *const u8)
+            .unwrap()
+    };
     ORIG_X.store(trampoline_x as *mut u8, Ordering::SeqCst);
     ORIG_Y.store(trampoline_y as *mut u8, Ordering::SeqCst);
     assert_eq!(registry.len(), 2);
@@ -175,8 +196,16 @@ fn queue_and_apply_batch() {
     let fp: extern "C" fn(i32) -> i32 = std::hint::black_box(target_p);
     let fq: extern "C" fn(i32) -> i32 = std::hint::black_box(target_q);
 
-    let trampoline_p = unsafe { registry.create(tp, detour_p as *const () as *const u8).unwrap() };
-    let trampoline_q = unsafe { registry.create(tq, detour_q as *const () as *const u8).unwrap() };
+    let trampoline_p = unsafe {
+        registry
+            .create(tp, detour_p as *const () as *const u8)
+            .unwrap()
+    };
+    let trampoline_q = unsafe {
+        registry
+            .create(tq, detour_q as *const () as *const u8)
+            .unwrap()
+    };
     ORIG_P.store(trampoline_p as *mut u8, Ordering::SeqCst);
     ORIG_Q.store(trampoline_q as *mut u8, Ordering::SeqCst);
 
@@ -199,7 +228,9 @@ fn queue_and_apply_batch() {
 
     // Queueing an unknown target reports NotFound.
     assert_eq!(
-        registry.queue_enable(target_unknown as *const () as *mut u8).unwrap_err(),
+        registry
+            .queue_enable(target_unknown as *const () as *mut u8)
+            .unwrap_err(),
         Error::NotFound,
     );
 
@@ -214,4 +245,67 @@ fn queue_and_apply_batch() {
     unsafe { registry.apply_queued().unwrap() };
     assert_eq!(std::hint::black_box(fp(0)), 3);
     assert_eq!(std::hint::black_box(fq(0)), 4);
+}
+
+#[test]
+fn partial_batch_keeps_successful_hooks_and_failed_requests() {
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    // Map a harmless function from a read-only shared file description. Linux
+    // can execute it, but mprotect cannot grant write access to this mapping.
+    let fd = unsafe { libc::memfd_create(c"smilehook-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    let mut backing = unsafe { File::from_raw_fd(fd) };
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    backing.set_len(page as u64).unwrap();
+    backing.write_all(&[0xb8, 7, 0, 0, 0, 0xc3]).unwrap(); // mov eax,7; ret
+    let readonly = File::open(format!("/proc/self/fd/{fd}")).unwrap();
+    let blocked = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            page,
+            libc::PROT_READ | libc::PROT_EXEC,
+            libc::MAP_SHARED,
+            readonly.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(blocked, libc::MAP_FAILED);
+
+    // This target belongs exclusively to this test, even when tests run in parallel.
+    #[inline(never)]
+    extern "C" fn writable(x: i32) -> i32 {
+        std::hint::black_box(x).wrapping_add(17)
+    }
+    extern "C" fn detour(_: i32) -> i32 {
+        42
+    }
+
+    let call: extern "C" fn(i32) -> i32 = std::hint::black_box(writable);
+    let target = call as *mut u8;
+    let blocked = blocked.cast::<u8>();
+    let read_only_call: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(blocked) };
+    let registry = Registry::new();
+    // SAFETY: both targets implement the integer C ABI and outlive the hooks.
+    unsafe {
+        for entry in [target, blocked] {
+            registry
+                .create(entry, detour as *const () as *const u8)
+                .unwrap();
+            registry.queue_enable(entry).unwrap();
+        }
+        assert_eq!(registry.apply_queued(), Err(Error::ProtectionFailed));
+        assert_eq!((call(1), read_only_call(1)), (42, 7));
+        // Retry the failing enable alongside a disable of the successful hook.
+        registry.queue_disable(target).unwrap();
+        assert_eq!(registry.apply_queued(), Err(Error::ProtectionFailed));
+        assert_eq!((call(1), read_only_call(1)), (18, 7));
+        registry.queue_disable(blocked).unwrap();
+        registry.apply_queued().unwrap();
+        registry.remove(blocked).unwrap();
+        registry.remove(target).unwrap();
+        assert_eq!(libc::munmap(blocked.cast(), page), 0);
+    }
 }

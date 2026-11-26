@@ -13,7 +13,7 @@ SmileHook redirects a function by overwriting its prologue with a jump to a
 written in safe-by-default Rust with every `unsafe` block justified. Injecting
 code into another process is a separate concern (see the [roadmap](#roadmap)).
 
-- **14-byte absolute jump** (`jmp [rip+0]` + address) — no ±2 GiB range limit.
+- **5-byte entry jump** to the detour or a nearby relay, with a 14-byte absolute fallback for distant targets.
 - **Faithful trampoline**: stolen instructions are relocated with
   [`iced-x86`](https://github.com/icedland/iced), including rewriting relative
   branches that no longer reach their target.
@@ -75,17 +75,21 @@ again (that would re-enter the detour).
 
 ## How it works
 
-1. **Decode** — `iced-x86` decodes the target's prologue so that only *whole*
-   instructions are stolen (at least 14 bytes).
-2. **Relocate** — those instructions are re-encoded into an executable page
-   (`mmap`), followed by a jump back to `target + N`. Calling the trampoline is
-   equivalent to calling the original.
-3. **Patch** — the prologue is overwritten with a 14-byte absolute indirect
-   jump: `FF 25 00 00 00 00` (`jmp qword ptr [rip + 0]`) followed by the 8-byte
-   detour address. Unlike an `E9 rel32` jump, this form has no range limit.
-4. **Freeze** — every enable, disable, and drop happens under a *stop-the-world*
-   freeze (see [Safety and concurrency](#safety-and-concurrency)), so concurrent
-   callers never execute a partially patched prologue.
+1. **Choose the entry jump.** If the detour fits a signed 32-bit displacement
+   from `target + 5`, use a five-byte `E9 rel32` directly. Otherwise, try a
+   five-byte jump to a relay near the target. The relay contains a 14-byte
+   indirect jump (`jmp [rip+0]` followed by the 64-bit detour address).
+   If neither destination is in range, place the 14-byte jump at the entry.
+   Rust and C callers use the same automatic selection.
+2. **Build the trampoline.** SmileHook uses the gaps in `/proc/self/maps` as
+   address hints for an executable mapping and checks the address returned by
+   `mmap`. The optional relay and the trampoline share that mapping. `iced-x86`
+   relocates whole instructions until they cover the selected entry jump, then
+   emits a jump back to the next original instruction.
+3. **Apply the patch.** Enabling writes exactly 5 or 14 bytes while the other
+   threads are parked. Disabling restores exactly those bytes. For example, if
+   two three-byte instructions cover a five-byte patch, the trampoline executes
+   both and jumps back to `target + 6`. The sixth byte at the target stays intact.
 
 `iced-x86`'s `BlockEncoder` handles the subtle part: if a stolen relative
 `call`/`jmp` can no longer reach its target from the trampoline, it is rewritten
@@ -94,7 +98,9 @@ is handed to the encoder *as a block instruction* (not appended by hand) so the
 layout stays correct. Because the encoder does not report a usable offset for an
 instruction it rewrites this way, SmileHook re-derives each relocated offset by
 decoding the encoded trampoline, and records a **boundary map** (original offset
-→ trampoline offset) used to fix up any thread frozen mid-prologue.
+→ trampoline offset) used to fix up any thread frozen mid-prologue. If a
+conditional branch expands into several instructions with no unique resume point,
+creation returns `Error::Relocation` before modifying the target.
 
 ## Hooking by symbol name
 
@@ -186,23 +192,27 @@ ISA-specific logic (decode, relocate, jump emission) is isolated in
 Installing a hook patches live, executable code, so the detour **must** be
 ABI-compatible with the target.
 
-The 14-byte write is not atomic, and Linux has no in-process "suspend thread"
+Neither entry encoding can be written atomically in general, and Linux has no in-process "suspend thread"
 primitive, so SmileHook makes patching safe against concurrent execution with a
 **stop-the-world freeze**. During every enable, disable, and drop the patching
 thread:
 
 1. enumerates the other threads via `/proc/self/task` and sends each a real-time
    signal (`tgkill` with `SIGRTMIN+4`);
-2. waits until all of them have parked inside an async-signal-safe handler
-   (threads that exit before parking are dropped from the wait set);
-3. relocates any thread caught in the affected bytes — both its saved
-   instruction pointer **and** return addresses on its stack that point into the
-   stolen prologue (a `call` in the prologue would otherwise return onto patched
-   bytes) — using the relocation boundary map;
-4. applies the patch and releases the threads.
+2. waits for signaled threads to park and checks their count plus the
+   coordinator against the kernel thread count. An incomplete snapshot is
+   retried before writing the patch;
+3. writes the patch and closes admission to the signal handler;
+4. releases the parked threads. Before resuming, each handler uses the boundary
+   map to adjust the saved instruction pointer and any identified return addresses
+   that fall inside the overwritten prologue. Teardown waits for these handlers
+   before releasing the trampoline. When a displaced call can leave a return
+   address on the stack, frame reads are bounded by the writable mapping
+   containing the interrupted stack pointer.
 
-A thread that blocks the freeze signal makes the operation fail with
-`Error::FreezeTimeout` rather than hang. `Registry` operations are additionally
+A blocked freeze signal yields `Error::FreezeTimeout` before any patch is
+written. Explicit removal retains the hook in the registry on failure so the
+caller can retry. `Registry` operations are additionally
 serialized by a mutex.
 
 One obligation remains the caller's: **do not remove or drop a hook while its
@@ -224,9 +234,16 @@ handful:
   random inputs each, checking that a transparent detour reproduces the original
   exactly and a transforming detour composes correctly.
 
-Functions whose optimized prologue is shorter than the 14-byte jump (e.g. the
-`endbr64; mov; syscall; ret` syscall wrappers) are refused with
-`Error::PrologueTooShort` rather than allowed to overwrite the adjacent function.
+The libc execution tests compare `memchr`, `memrchr`, `memmove`, and `strtol`
+with their trampolines across alignments, overlapping buffers, and numeric
+overflow. A separate C ABI test activates a hook on `strnlen` and verifies
+detour calls before activation, while enabled, and after removal.
+The tests also enable a hook on glibc `getpid`, call the original, and restore the
+entry. They also exercise direct jumps, relays and the absolute fallback, and run the
+libc relocation corpus with both entry sizes. A six-byte `mov eax, imm32; ret`
+can accept a five-byte entry. A three-byte `xor eax, eax; ret` yields
+`Error::PrologueTooShort`. A distant detour with no reachable relay still
+requires enough whole instructions to cover 14 bytes.
 
 ## Building and testing
 
@@ -247,7 +264,7 @@ the hooked one — never a torn result.
 
 ## Status
 
-- [x] x86-64 inline hook (14-byte absolute jump)
+- [x] x86-64 inline hook (5-byte direct or relay jump, 14-byte absolute fallback)
 - [x] Trampoline with full instruction relocation and a boundary map for
       instruction-pointer / return-address fix-ups
 - [x] RAII `Hook`: enable / disable / restore on drop

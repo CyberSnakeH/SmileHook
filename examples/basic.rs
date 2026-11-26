@@ -48,14 +48,26 @@ fn main() -> smilehook::Result<()> {
     }
     println!("registered {} hooks", registry.len());
 
-    println!("before:   add(2, 3) = {}, mul(2, 3) = {}", add_fn(2, 3), mul_fn(2, 3));
+    println!(
+        "before:   add(2, 3) = {}, mul(2, 3) = {}",
+        add_fn(2, 3),
+        mul_fn(2, 3)
+    );
 
     // SAFETY: single-threaded; no other thread executes the targets.
     unsafe { registry.enable_all()? };
-    println!("enabled:  add(2, 3) = {}, mul(2, 3) = {}", add_fn(2, 3), mul_fn(2, 3));
+    println!(
+        "enabled:  add(2, 3) = {}, mul(2, 3) = {}",
+        add_fn(2, 3),
+        mul_fn(2, 3)
+    );
 
     unsafe { registry.disable_all()? };
-    println!("disabled: add(2, 3) = {}, mul(2, 3) = {}", add_fn(2, 3), mul_fn(2, 3));
+    println!(
+        "disabled: add(2, 3) = {}, mul(2, 3) = {}",
+        add_fn(2, 3),
+        mul_fn(2, 3)
+    );
 
     unsafe {
         registry.remove(add_target)?;

@@ -34,8 +34,11 @@ fn concurrent_calls_during_toggling_stay_valid() {
     let registry = Registry::new();
     let target = ts_target as *const () as *mut u8;
 
-    let trampoline =
-        unsafe { registry.create(target, ts_detour as *const () as *const u8).unwrap() };
+    let trampoline = unsafe {
+        registry
+            .create(target, ts_detour as *const () as *const u8)
+            .unwrap()
+    };
     TS_ORIGINAL.store(trampoline as *mut u8, Ordering::SeqCst);
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -117,8 +120,16 @@ fn concurrent_batch_apply_stays_valid() {
     let t1 = b1_target as *const () as *mut u8;
     let t2 = b2_target as *const () as *mut u8;
 
-    let tr1 = unsafe { registry.create(t1, b1_detour as *const () as *const u8).unwrap() };
-    let tr2 = unsafe { registry.create(t2, b2_detour as *const () as *const u8).unwrap() };
+    let tr1 = unsafe {
+        registry
+            .create(t1, b1_detour as *const () as *const u8)
+            .unwrap()
+    };
+    let tr2 = unsafe {
+        registry
+            .create(t2, b2_detour as *const () as *const u8)
+            .unwrap()
+    };
     B1_ORIGINAL.store(tr1 as *mut u8, Ordering::SeqCst);
     B2_ORIGINAL.store(tr2 as *mut u8, Ordering::SeqCst);
 
@@ -165,4 +176,51 @@ fn concurrent_batch_apply_stays_valid() {
     unsafe { registry.apply_queued().unwrap() };
     unsafe { registry.remove(t1).unwrap() };
     unsafe { registry.remove(t2).unwrap() };
+}
+
+#[test]
+fn calls_from_new_and_exiting_threads_survive_patching() {
+    use std::sync::Barrier;
+
+    #[inline(never)]
+    extern "C" fn target(x: i32) -> i32 {
+        std::hint::black_box(x).wrapping_add(3)
+    }
+    extern "C" fn detour(_: i32) -> i32 {
+        42
+    }
+
+    let call: extern "C" fn(i32) -> i32 = std::hint::black_box(target);
+    let entry = call as *mut u8;
+    let registry = Registry::new();
+    unsafe {
+        registry
+            .create(entry, detour as *const () as *const u8)
+            .unwrap()
+    };
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..64 {
+                // Exiting and starting callers change /proc/self/task while
+                // the coordinator is enumerating threads for its next patch.
+                std::thread::spawn(move || {
+                    for _ in 0..256 {
+                        assert!(matches!(call(7), 10 | 42));
+                    }
+                })
+                .join()
+                .unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..64 {
+            unsafe { registry.enable(entry).unwrap() };
+            assert_eq!(call(7), 42);
+            unsafe { registry.disable(entry).unwrap() };
+            assert_eq!(call(7), 10);
+        }
+    });
+    unsafe { registry.remove(entry).unwrap() };
 }

@@ -9,7 +9,7 @@
 //!
 //! The functions span several prologue shapes (leaf, early `call`, large stack
 //! frame, branches, SSE/float, many locals). Targets whose optimized prologue is
-//! shorter than the 14-byte jump are refused with [`Error::PrologueTooShort`] and
+//! shorter than the selected entry jump are refused with [`Error::PrologueTooShort`] and
 //! skipped — exercising the safety net rather than corrupting adjacent code.
 
 use smilehook::{Error, Registry};
@@ -37,7 +37,8 @@ extern "C" fn transforming_detour(x: i64) -> i64 {
 
 #[inline(never)]
 extern "C" fn syn_leaf(x: i64) -> i64 {
-    x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    x.wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407)
 }
 
 #[inline(never)]
@@ -120,11 +121,12 @@ fn fuzz_one(name: &str, f: extern "C" fn(i64) -> i64) -> bool {
 
     // Pass 1: transparent detour must reproduce the original exactly.
     let reg = Registry::new();
-    let trampoline = match unsafe { reg.create(target, transparent_detour as *const () as *const u8) } {
-        Ok(t) => t,
-        Err(Error::PrologueTooShort) => return false,
-        Err(e) => panic!("unexpected create error for {name}: {e}"),
-    };
+    let trampoline =
+        match unsafe { reg.create(target, transparent_detour as *const () as *const u8) } {
+            Ok(t) => t,
+            Err(Error::PrologueTooShort) => return false,
+            Err(e) => panic!("unexpected create error for {name}: {e}"),
+        };
     ORIGINAL.store(trampoline as *mut u8, Ordering::SeqCst);
 
     unsafe { reg.enable(target).unwrap() };
@@ -139,8 +141,10 @@ fn fuzz_one(name: &str, f: extern "C" fn(i64) -> i64) -> bool {
 
     // Pass 2: transforming detour must compose with the trampoline.
     let reg = Registry::new();
-    let trampoline =
-        unsafe { reg.create(target, transforming_detour as *const () as *const u8).unwrap() };
+    let trampoline = unsafe {
+        reg.create(target, transforming_detour as *const () as *const u8)
+            .unwrap()
+    };
     ORIGINAL.store(trampoline as *mut u8, Ordering::SeqCst);
 
     unsafe { reg.enable(target).unwrap() };
@@ -179,5 +183,8 @@ fn differential_fuzz_synthetic_prologues() {
     }
 
     eprintln!("[fuzz] fuzzed={fuzzed} skipped_too_short={skipped} (x{ITERATIONS} inputs each)");
-    assert!(fuzzed >= 3, "expected several hookable synthetic prologues, fuzzed {fuzzed}");
+    assert!(
+        fuzzed >= 3,
+        "expected several hookable synthetic prologues, fuzzed {fuzzed}"
+    );
 }
